@@ -72,36 +72,35 @@ struct BackupPage {
       if (uris.length === 0) {
         return
       }
-      // 流式导出(E5):按分页拉取逐条落盘,避免大账本一次性进内存
-      const file: fs.File = fs.openSync(uris[0], fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE)
-      fs.writeSync(file.fd, `{"app":"ZeroIsle","version":1,"exportedAt":"${new Date().toISOString()}","records":[`)
-      const PAGE: number = 500
-      let offset: number = 0
+      // 按页异步写入,避免逐条同步落盘或一次加载整个账本
+      const file: fs.File = await fs.open(uris[0], fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE)
       let total: number = 0
-      let first: boolean = true
-      let go: boolean = true
-      while (go) {
-        const rows: HistoryItem[] = await Database.history(ctx, PAGE, offset)
-        if (rows.length === 0) {
-          go = false
-          break
-        }
-        for (const r of rows) {
-          const row: BackupRow = {
-            factor_id: r.factorId,
-            amount: r.amount,
-            record_date: r.date,
-            note: r.note ?? '',
-            source: r.source
+      try {
+        await fs.write(file.fd, `{"app":"ZeroIsle","version":1,"exportedAt":"${new Date().toISOString()}","records":[`)
+        const PAGE: number = 500
+        while (true) {
+          const rows: HistoryItem[] = await Database.history(ctx, PAGE, total)
+          if (rows.length === 0) {
+            break
           }
-          fs.writeSync(file.fd, (first ? '' : ',') + JSON.stringify(row))
-          first = false
+          const records: string[] = []
+          for (const r of rows) {
+            const row: BackupRow = {
+              factor_id: r.factorId,
+              amount: r.amount,
+              record_date: r.date,
+              note: r.note ?? '',
+              source: r.source
+            }
+            records.push(JSON.stringify(row))
+          }
+          await fs.write(file.fd, (total === 0 ? '' : ',') + records.join(','))
+          total += rows.length
         }
-        offset += rows.length
-        total += rows.length
+        await fs.write(file.fd, ']}')
+      } finally {
+        await fs.close(file)
       }
-      fs.writeSync(file.fd, ']}')
-      fs.closeSync(file)
       emitter.emit({ eventId: EVT_DATA_CHANGED }, {})
       toast(`备份完成,共 ${total} 条记录`)
     }).catch(() => {
